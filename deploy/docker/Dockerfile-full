@@ -26,7 +26,6 @@ FROM debian:bookworm-slim
 
 COPY ./deploy/docker/docker-entrypoint.sh /usr/bin/docker-entrypoint.sh
 COPY --from=builder /go/kuiper/_build/kuiper-* /kuiper/
-COPY --from=builder /usr/local/lib/libduckdb.so /usr/local/lib/
 
 ARG DEBIAN_FRONTEND="noninteractive"
 

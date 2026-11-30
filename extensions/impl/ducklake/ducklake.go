@@ -53,13 +53,16 @@ type CatalogConf struct {
 }
 
 type StorageConf struct {
-	Type     string `json:"storage_type"`
-	Endpoint string `json:"storage_endpoint"`
-	Bucket   string `json:"storage_bucket"`
-	KeyId    string `json:"storage_key_id"`
-	Secret   string `json:"storage_secret"`
-	UseSSL   bool   `json:"use_ssl"`
-	UrlStyle string `json:"url_style"`
+	Type            string `json:"storage_type"`
+	StorageAuthType string `json:"storage_authentication_type"`
+	Endpoint        string `json:"storage_endpoint"`
+	Bucket          string `json:"storage_bucket"`
+	KeyId           string `json:"storage_key_id"`
+	Secret          string `json:"storage_secret"`
+	UseSSL          *bool  `json:"storage_use_ssl"`
+	UrlStyle        string `json:"storage_path_style"`
+	VerifySSL       *bool  `json:"storage_verify_ssl"`
+	Region          string `json:"storage_region"`
 }
 
 type c struct {
@@ -150,6 +153,20 @@ func (d *DuckLakeSink) configure(props map[string]any) error {
 		}
 		if d.conf.Storage.Bucket == "" {
 			return fmt.Errorf("error configuring ducklake sink: missing storage s3 bucket")
+		}
+		// The union is decided here as well as in the secret builder: a
+		// configuration the sink cannot turn into a secret is refused when it is
+		// provisioned, not when the stream connects.
+		if err := validateStorageAuth(d.conf.Storage); err != nil {
+			return fmt.Errorf("error configuring ducklake sink: s3 secret: %w", err)
+		}
+		// URL_STYLE accepts the duckdb vocabulary only: a connection declaring
+		// another spelling is refused here instead of failing the secret
+		// statement built from it at connect time.
+		switch d.conf.Storage.UrlStyle {
+		case "", "path", "vhost":
+		default:
+			return fmt.Errorf("error configuring ducklake sink: unsupported storage url style %q: use path or vhost", d.conf.Storage.UrlStyle)
 		}
 	default:
 		return fmt.Errorf("error configuring ducklake sink: storage type not supported")
@@ -442,23 +459,38 @@ func (d *DuckLakeSink) attachDucklake(ctx context.Context) error {
 		}
 	}
 
-	query, _ = queryCreateStorageSecret(d.conf.Storage)
-	_, err = d.conn.ExecContext(ctx, query)
-	if err != nil {
-		return err
-	}
-
-	query, _ = queryCreateCatalogSecret(d.conf.Catalog)
-	if query != "" {
-		_, err = d.conn.ExecContext(ctx, query)
-		if err != nil {
+	if d.conf.Storage.StorageAuthType == storageAuthAWSIAMRole {
+		if _, err := d.conn.ExecContext(ctx, "INSTALL aws;"); err != nil {
 			return err
 		}
 	}
 
-	query, _ = queryCreateSecretDucklake(d.conf.Storage, d.conf.Catalog.Type)
-	_, err = d.conn.ExecContext(ctx, query)
+	query, err = queryCreateStorageSecret(d.conf.Storage)
 	if err != nil {
+		return err
+	}
+
+	if _, err := d.conn.ExecContext(ctx, query); err != nil {
+		return err
+	}
+
+	query, err = queryCreateCatalogSecret(d.conf.Catalog)
+	if err != nil {
+		return err
+	}
+
+	if query != "" {
+		if _, err := d.conn.ExecContext(ctx, query); err != nil {
+			return err
+		}
+	}
+
+	query, err = queryCreateSecretDucklake(d.conf.Storage, d.conf.Catalog.Type)
+	if err != nil {
+		return err
+	}
+
+	if _, err := d.conn.ExecContext(ctx, query); err != nil {
 		return err
 	}
 
@@ -470,22 +502,109 @@ func (d *DuckLakeSink) attachDucklake(ctx context.Context) error {
 	return nil
 }
 
+const (
+	storageAuthAccessKey  = "access_key"
+	storageAuthAWSIAMRole = "aws_iam_role"
+)
+
+// resolveStorageAuthType normalizes the authentication marker: an absent marker is
+// the access key arm, because the confKeys written before the role existed declare
+// no marker at all.
+func resolveStorageAuthType(conf StorageConf) string {
+	if conf.StorageAuthType == "" {
+		return storageAuthAccessKey
+	}
+
+	return conf.StorageAuthType
+}
+
+// validateStorageAuth enforces the storage authentication union: the type decides
+// which set is populated, and a member of the other set is an error rather than a
+// silent choice of one of the two. The messages carry no context, so each caller
+// names the place the rule was broken.
+func validateStorageAuth(conf StorageConf) error {
+	switch resolveStorageAuthType(conf) {
+	case storageAuthAccessKey:
+		if conf.KeyId == "" || conf.Secret == "" {
+			return fmt.Errorf("access key authentication is required")
+		}
+	case storageAuthAWSIAMRole:
+		if conf.KeyId != "" || conf.Secret != "" {
+			return fmt.Errorf("role authentication declares no credential member, found storage key id or secret")
+		}
+	default:
+		return fmt.Errorf("unsupported storage authentication type %q", conf.StorageAuthType)
+	}
+
+	return nil
+}
+
 func queryCreateStorageSecret(conf StorageConf) (string, error) {
 	switch conf.Type {
 	case "s3":
-		useSSL := "FALSE"
-		if conf.UseSSL {
-			useSSL = "TRUE"
+		members, err := s3SecretMembers(conf)
+		if err != nil {
+			return "", err
 		}
-		urlStyle := "path"
-		if conf.UrlStyle != "" {
-			urlStyle = conf.UrlStyle
-		}
-		query := fmt.Sprintf("CREATE OR REPLACE SECRET s3_secret (TYPE s3, KEY_ID '%s', SECRET '%s', ENDPOINT '%s', USE_SSL %s, URL_STYLE '%s');", conf.KeyId, conf.Secret, conf.Endpoint, useSSL, urlStyle)
-		return query, nil
+
+		return fmt.Sprintf("CREATE OR REPLACE SECRET s3_secret (%s);", strings.Join(members, ", ")), nil
 	default:
 		return "", fmt.Errorf("error connecting ducklake sink: storage type not supported")
 	}
+}
+
+// s3SecretMembers lists the secret members of each arm of the storage
+// authentication union. The access key arm carries the keys; the role arm
+// carries none, because the credentials are resolved by the chain of the host
+// the sink runs on, and a role that also declares keys would leave the reader
+// guessing which of the two wins.
+//
+// The transport members are emitted only when the connection declares them, so an
+// undeclared member keeps the DuckDB default instead of the value the sink would
+// otherwise force on it.
+func s3SecretMembers(conf StorageConf) ([]string, error) {
+	if err := validateStorageAuth(conf); err != nil {
+		return nil, fmt.Errorf("error connecting ducklake sink: s3 secret: %w", err)
+	}
+
+	members := []string{"TYPE s3"}
+	switch resolveStorageAuthType(conf) {
+	case storageAuthAccessKey:
+		members = append(members, fmt.Sprintf("KEY_ID '%s'", conf.KeyId), fmt.Sprintf("SECRET '%s'", conf.Secret))
+	case storageAuthAWSIAMRole:
+		members = append(members, "PROVIDER credential_chain")
+	}
+
+	members = append(members, fmt.Sprintf("ENDPOINT '%s'", conf.Endpoint))
+
+	if conf.UseSSL != nil {
+		members = append(members, "USE_SSL "+sqlBoolean(*conf.UseSSL))
+	}
+
+	if conf.UrlStyle != "" {
+		members = append(members, fmt.Sprintf("URL_STYLE '%s'", conf.UrlStyle))
+	}
+
+	if conf.Region != "" {
+		members = append(members, fmt.Sprintf("REGION '%s'", conf.Region))
+	}
+
+	if conf.VerifySSL != nil {
+		members = append(members, "VERIFY_SSL "+sqlBoolean(*conf.VerifySSL))
+	}
+
+	return members, nil
+}
+
+// sqlBoolean renders a boolean the way the duckdb secret statement expects it:
+// the literals are upper case, unlike the ones the fmt and strconv packages
+// print.
+func sqlBoolean(value bool) string {
+	if value {
+		return "TRUE"
+	}
+
+	return "FALSE"
 }
 
 func queryCreateCatalogSecret(conf CatalogConf) (string, error) {

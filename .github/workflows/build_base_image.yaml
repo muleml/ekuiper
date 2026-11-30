@@ -4,10 +4,8 @@ permissions:
   contents: read
   packages: write
 
-## Update the base image every month and every change in the dockerfiles
+## Rebuilt only on demand: dispatch this workflow to publish a new base image.
 on:
-  schedule:
-    - cron: "0 3 1 * *"
   workflow_dispatch:
 
 ## Build base images to be used by other github workflows

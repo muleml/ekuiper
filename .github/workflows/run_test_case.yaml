@@ -5,17 +5,9 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  push:
-    tags:
-      - "*"
-    branches:
-      - main
   pull_request:
     paths-ignore:
       - "docs/**"
-  release:
-    types:
-      - published
 
 permissions:
   contents: read

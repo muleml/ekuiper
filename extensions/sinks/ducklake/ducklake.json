@@ -224,6 +224,21 @@
       }
     },
     {
+      "name": "storage_authentication_type",
+      "default": "access_key",
+      "optional": true,
+      "control": "text",
+      "type": "string",
+      "hint": {
+        "en_US": "S3 authentication mode: access_key or aws_iam_role.",
+        "zh_CN": "S3 身份驗證模式：access_key 或 aws_iam_role。"
+      },
+      "label": {
+        "en_US": "S3 authentication type",
+        "zh_CN": "S3 身份驗證類型"
+      }
+    },
+    {
       "name": "storage_key_id",
       "default": "",
       "optional": true,
@@ -254,8 +269,38 @@
       }
     },
     {
+      "name": "storage_region",
+      "default": "",
+      "optional": true,
+      "control": "text",
+      "type": "string",
+      "hint": {
+        "en_US": "S3 region of the bucket, when the endpoint requires one.",
+        "zh_CN": "S3 桶的區域，當端點需要時填寫。"
+      },
+      "label": {
+        "en_US": "S3 region",
+        "zh_CN": "S3 區域"
+      }
+    },
+    {
+      "name": "storage_verify_ssl",
+      "default": true,
+      "optional": true,
+      "control": "radio",
+      "type": "bool",
+      "hint": {
+        "en_US": "Whether to verify the certificate of the S3 storage.",
+        "zh_CN": "是否驗證 S3 儲存的憑證。"
+      },
+      "label": {
+        "en_US": "S3 verify ssl",
+        "zh_CN": "S3 驗證安全憑證"
+      }
+    },
+    {
       "name": "storage_use_ssl",
-      "default": false,
+      "default": true,
       "optional": true,
       "control": "radio",
       "type": "bool",
